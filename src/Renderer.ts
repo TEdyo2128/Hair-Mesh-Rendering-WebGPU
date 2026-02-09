@@ -1,16 +1,12 @@
 import { Camera } from "./Camera"
+import { computeShaderSource } from "./HairComputeShader"
 
 // Shader para desenhar linhas
-const shaderSource = `
+const renderShaderSource = /* wgsl */`
   struct Uniforms {
     viewProjection: mat4x4<f32>,
   }
   @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-
-  struct VertexInput {
-    @location(0) position: vec4<f32>,
-    @location(1) color: vec3<f32>,
-  }
 
   struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -18,10 +14,14 @@ const shaderSource = `
   }
 
   @vertex
-  fn vs_main(input: VertexInput) -> VertexOutput {
+  fn vs_main(@location(0) position: vec4<f32>) -> VertexOutput {
     var output: VertexOutput;
-    output.position = uniforms.viewProjection * vec4<f32>(input.position.xyz, 1.0);
-    output.color = input.color;
+    output.position = uniforms.viewProjection * vec4<f32>(position.xyz, 1.0);
+
+    // cor baseada na altura
+    let height = position.y / 4.0;
+    output.color = mix(vec3f(0.2, 0.1, 0.0), vec3f(1.0, 0.9, 0.6), height); // castanho para loiro
+
     return output;
   }
 
@@ -38,12 +38,22 @@ export class Renderer {
   context: GPUCanvasContext | null = null
   format: GPUTextureFormat = 'bgra8unorm'
 
-  pipeline: GPURenderPipeline | null = null
-  vertexBuffer: GPUBuffer | null = null
+  renderPipeline: GPURenderPipeline | null = null
+  computePipeline: GPUComputePipeline | null = null
+
+  guideMeshBuffer: GPUBuffer | null = null // input
+  hairBuffer: GPUBuffer | null = null // output
   uniformBuffer: GPUBuffer | null = null
-  bindGroup: GPUBindGroup | null = null
+  computeParamsBuffer: GPUBuffer | null = null
+
+  renderBindGroup: GPUBindGroup | null = null
+  computeBindGroup: GPUBindGroup | null = null
 
   camera: Camera
+
+  // Configs do cabelo
+  STRAND_COUNT = 10000
+  SEGMENTS_PER_STRAND = 16
 
   vertices = new Float32Array([
     // Base (Triangulo de baixo)
@@ -62,8 +72,6 @@ export class Renderer {
     3, 4, 4, 5, 5, 3, // Topo
     0, 3, 1, 4, 2, 5  // Arestas verticais
   ])
-
-  indexBuffer: GPUBuffer | null = null
 
   constructor(canvas: HTMLCanvasElement) {
       this.canvas = canvas
@@ -101,81 +109,124 @@ export class Renderer {
       console.log('WebGPU inicializado com sucesso!', this.device.limits)
 
       await this.createAssets()
-      this.createPipeline()
+      this.createPipelines()
       this.render()
   }
 
   async createAssets() {
     if (!this.device) return
 
-    this.vertexBuffer = this.device.createBuffer({
+    this.guideMeshBuffer = this.device.createBuffer({
       size: this.vertices.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       mappedAtCreation: true
     })
-    new Float32Array(this.vertexBuffer.getMappedRange()).set(this.vertices)
-    this.vertexBuffer.unmap()
+    new Float32Array(this.guideMeshBuffer.getMappedRange()).set(this.vertices)
+    this.guideMeshBuffer.unmap()
 
-    this.indexBuffer = this.device.createBuffer({
-      size: this.indexes.byteLength,
-      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-      mappedAtCreation: true
+    // Tamanho = fios * segmentos * 4 floats (vec4) * 4 bytes
+    const hairBufferSize = this.STRAND_COUNT * this.SEGMENTS_PER_STRAND * 4 * 4
+    this.hairBuffer = this.device.createBuffer({
+      size: hairBufferSize,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE
     })
-    new Uint16Array(this.indexBuffer.getMappedRange()).set(this.indexes)
-    this.indexBuffer.unmap()
+
+    // this.indexBuffer = this.device.createBuffer({
+    //   size: this.indexes.byteLength,
+    //   usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+    //   mappedAtCreation: true
+    // })
+    // new Uint16Array(this.indexBuffer.getMappedRange()).set(this.indexes)
+    // this.indexBuffer.unmap()
 
     this.uniformBuffer = this.device.createBuffer({
       size: 64,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     })
+
+    const paramsData = new Uint32Array([this.STRAND_COUNT, this.SEGMENTS_PER_STRAND, 0, 0]) // padding
+    this.computeParamsBuffer = this.device.createBuffer({
+      size: paramsData.byteLength,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      mappedAtCreation: true
+    })
+    new Uint32Array(this.computeParamsBuffer.getMappedRange()).set(paramsData)
+    this.computeParamsBuffer.unmap()
   }
 
-  createPipeline() {
-    if (!this.device || !this.uniformBuffer) return
+  createPipelines() {
+    if (!this.device || !this.guideMeshBuffer || !this.hairBuffer || !this.uniformBuffer || !this.computeParamsBuffer) return
 
-    const shaderModule = this.device.createShaderModule({
-      code: shaderSource
+    // -- COMPUTE PIPELINE --
+    const computeModule = this.device.createShaderModule({
+      code: computeShaderSource
     })
 
-    const vertexLayout: GPUVertexBufferLayout = {
-      arrayStride: 24,
-      attributes: [
-        {
-          shaderLocation: 0,
-          offset: 0,
-          format: 'float32x3'
-        },
-        {
-          shaderLocation: 1,
-          offset: 12,
-          format: 'float32x3'
-        }
-      ]
-    }
-
-    this.pipeline = this.device.createRenderPipeline({
+    this.computePipeline = this.device.createComputePipeline({
       layout: 'auto',
-      vertex: {
-        module: shaderModule,
-        entryPoint: 'vs_main',
-        buffers: [vertexLayout]
-      },
-      fragment: {
-        module: shaderModule,
-        entryPoint: 'fs_main',
-        targets: [
-          {
-            format: this.format
-          }
-        ]
-      },
-      primitive: {
-        topology: 'line-list',
+      compute: {
+        module: computeModule,
+        entryPoint: 'main'
       }
     })
 
-    this.bindGroup = this.device.createBindGroup({
-      layout: this.pipeline.getBindGroupLayout(0),
+    this.computeBindGroup = this.device.createBindGroup({
+      layout: this.computePipeline.getBindGroupLayout(0),
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            buffer: this.computeParamsBuffer
+          }
+        },
+        {
+          binding: 1,
+          resource: {
+            buffer: this.guideMeshBuffer
+          }
+        },
+        {
+          binding: 2,
+          resource: {
+            buffer: this.hairBuffer
+          }
+        }
+      ]
+    })
+
+    // -- RENDER PIPELINE --
+    const renderModule = this.device.createShaderModule({
+      code: renderShaderSource
+    })
+
+    this.renderPipeline = this.device.createRenderPipeline({
+      layout: 'auto',
+      vertex: {
+        module: renderModule,
+        entryPoint: 'vs_main',
+        buffers: [{
+          arrayStride: 16,
+          attributes: [{
+            shaderLocation: 0,
+            offset: 0,
+            format: 'float32x4'
+          }]
+        }]
+      },
+      fragment: {
+        module: renderModule,
+        entryPoint: 'fs_main',
+        targets: [{
+          format: this.format
+        }]
+      },
+      primitive: {
+        topology: 'line-list'
+      }
+    })
+
+    this.renderBindGroup = this.device.createBindGroup({
+      layout: this.renderPipeline.getBindGroupLayout(0),
       entries: [{
         binding: 0,
         resource: {
@@ -186,33 +237,39 @@ export class Renderer {
   }
 
   render () {
-      if (!this.device || !this.context || !this.pipeline || !this.bindGroup || !this.vertexBuffer || !this.indexBuffer || !this.uniformBuffer) {
+      if (!this.device || !this.context || !this.renderPipeline || !this.computePipeline) {
         return
       }
 
       // Atualiza camera na gpu
-      this.device.queue.writeBuffer(this.uniformBuffer, 0, new Float32Array(this.camera.getMatrixData()))
+      this.device.queue.writeBuffer(this.uniformBuffer!, 0, new Float32Array(this.camera.getMatrixData()))
 
       const commandEncoder = this.device.createCommandEncoder()
+
+      // gerar o cabelo
+      const computePass = commandEncoder.beginComputePass()
+      computePass.setPipeline(this.computePipeline)
+      computePass.setBindGroup(0, this.computeBindGroup)
+
+      computePass.dispatchWorkgroups(Math.ceil(this.STRAND_COUNT / 64))
+      computePass.end()
+
       const textureView = this.context.getCurrentTexture().createView()
+      const renderPass = commandEncoder.beginRenderPass({
+        colorAttachments: [{
+          view: textureView,
+          clearValue: { r: 0.1, g: 0.1, b: 0.15, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store'
+        }]
+      })
 
-      const renderPassDescriptor: GPURenderPassDescriptor = {
-          colorAttachments: [{
-              view: textureView,
-              clearValue: { r: 0.1, g: 0.1, b: 0.15, a: 1 },
-              loadOp: 'clear',
-              storeOp: 'store',
-          }]
-      }
+      renderPass.setPipeline(this.renderPipeline)
+      renderPass.setBindGroup(0, this.renderBindGroup)
+      renderPass.setVertexBuffer(0, this.hairBuffer)
 
-      const passEncoder = commandEncoder.beginRenderPass(renderPassDescriptor)
-      passEncoder.setPipeline(this.pipeline)
-      passEncoder.setBindGroup(0, this.bindGroup)
-      passEncoder.setVertexBuffer(0, this.vertexBuffer)
-      passEncoder.setIndexBuffer(this.indexBuffer, 'uint16')
-      
-      passEncoder.drawIndexed(18)
-      passEncoder.end()
+      renderPass.draw(this.STRAND_COUNT * this.SEGMENTS_PER_STRAND)
+      renderPass.end()
 
       // envia os comandos pra gpu
       this.device.queue.submit([commandEncoder.finish()])
