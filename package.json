@@ -1,0 +1,20 @@
+{
+  "name": "hair-mesh-renderer",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.69",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.1"
+  },
+  "dependencies": {
+    "lil-gui": "^0.21.0",
+    "wgpu-matrix": "^3.4.0"
+  }
+}
