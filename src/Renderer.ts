@@ -45,6 +45,7 @@ export class Renderer {
   hairBuffer: GPUBuffer | null = null // output
   uniformBuffer: GPUBuffer | null = null
   computeParamsBuffer: GPUBuffer | null = null
+  hairIndexBuffer: GPUBuffer | null = null
 
   renderBindGroup: GPUBindGroup | null = null
   computeBindGroup: GPUBindGroup | null = null
@@ -130,6 +131,31 @@ export class Renderer {
       size: hairBufferSize,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE
     })
+
+    const indexesPerStrand = this.SEGMENTS_PER_STRAND + 1 // para Primitive Restart
+    const totalIndexes = this.STRAND_COUNT * indexesPerStrand
+
+    const indexes = new Uint32Array(totalIndexes)
+
+    let indexCounter = 0
+    for (let i = 0; i < this.STRAND_COUNT; i++) {
+      const startVertex = i * this.SEGMENTS_PER_STRAND
+
+      for (let j = 0; j < this.SEGMENTS_PER_STRAND; j++) {
+        indexes[indexCounter++] = startVertex + j
+      }
+
+      // adiciona Primitive Restart index
+      indexes[indexCounter++] = 0xffffffff
+    }
+
+    this.hairIndexBuffer = this.device.createBuffer({
+      size: indexes.byteLength,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+      mappedAtCreation: true
+    })
+    new Uint32Array(this.hairIndexBuffer.getMappedRange()).set(indexes)
+    this.hairIndexBuffer.unmap()
 
     // this.indexBuffer = this.device.createBuffer({
     //   size: this.indexes.byteLength,
@@ -221,7 +247,8 @@ export class Renderer {
         }]
       },
       primitive: {
-        topology: 'line-list'
+        topology: 'line-strip',
+        stripIndexFormat: 'uint32',
       }
     })
 
@@ -237,7 +264,7 @@ export class Renderer {
   }
 
   render () {
-      if (!this.device || !this.context || !this.renderPipeline || !this.computePipeline) {
+      if (!this.device || !this.context || !this.renderPipeline || !this.computePipeline || !this.hairIndexBuffer) {
         return
       }
 
@@ -254,6 +281,7 @@ export class Renderer {
       computePass.dispatchWorkgroups(Math.ceil(this.STRAND_COUNT / 64))
       computePass.end()
 
+      // desenha o cabelo
       const textureView = this.context.getCurrentTexture().createView()
       const renderPass = commandEncoder.beginRenderPass({
         colorAttachments: [{
@@ -264,11 +292,16 @@ export class Renderer {
         }]
       })
 
+      renderPass.setViewport(0, 0, this.canvas.width, this.canvas.height, 0, 1)
+
       renderPass.setPipeline(this.renderPipeline)
       renderPass.setBindGroup(0, this.renderBindGroup)
       renderPass.setVertexBuffer(0, this.hairBuffer)
 
-      renderPass.draw(this.STRAND_COUNT * this.SEGMENTS_PER_STRAND)
+      renderPass.setIndexBuffer(this.hairIndexBuffer, 'uint32')
+
+      const indexCount = (this.SEGMENTS_PER_STRAND + 1) * this.STRAND_COUNT
+      renderPass.drawIndexed(indexCount)
       renderPass.end()
 
       // envia os comandos pra gpu
